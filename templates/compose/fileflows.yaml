@@ -7,7 +7,7 @@
 
 services:
   fileflows:
-    image: revenz/fileflows
+    image: revenz/fileflows:26.10
     environment:
       - SERVICE_URL_FILEFLOWS_5000
       - _APP_URL=$SERVICE_URL_FILE_FLOWS
@@ -23,7 +23,7 @@ services:
       - fileflows_common:/app/common
 
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:5000/api/system/version"]
+      test: ["CMD", "curl", "-f", "http://localhost:5000/"]
       interval: 2s
       timeout: 10s
       retries: 15

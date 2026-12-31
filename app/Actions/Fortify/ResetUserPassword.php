@@ -2,7 +2,9 @@
 
 namespace App\Actions\Fortify;
 
+use App\Actions\User\HandOverAccountToEmailOwner;
 use App\Models\User;
+use Illuminate\Auth\Events\Verified;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\Rules\Password;
@@ -21,9 +23,20 @@ class ResetUserPassword implements ResetsUserPasswords
             'password' => ['required', Password::defaults(), 'confirmed'],
         ])->validate();
 
-        $user->forceFill([
+        // The reset link went to the mailbox, so its owner now holds the password.
+        $takesOverInvitationAccount = $user->created_by_invitation;
+        $user->fill([
             'password' => Hash::make($input['password']),
-        ])->save();
-        $user->deleteAllSessions();
+            'force_password_reset' => false,
+        ])->forceFill(['created_by_invitation' => false])->save();
+        if ($takesOverInvitationAccount) {
+            // The hand-over removes every other way in, so only the owner of the address uses the account now.
+            if (! $user->hasVerifiedEmail() && $user->markEmailAsVerified()) {
+                event(new Verified($user));
+            }
+            HandOverAccountToEmailOwner::run($user, 'invitation_account_password_reset');
+        } else {
+            $user->deleteAllSessions();
+        }
     }
 }

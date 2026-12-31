@@ -4,6 +4,7 @@ namespace App\Actions\Stripe;
 
 use App\Jobs\ServerLimitCheckJob;
 use App\Models\Team;
+use Stripe\Exception\InvalidRequestException;
 use Stripe\StripeClient;
 
 class UpdateSubscriptionQuantity
@@ -16,7 +17,7 @@ class UpdateSubscriptionQuantity
 
     public function __construct(?StripeClient $stripe = null)
     {
-        $this->stripe = $stripe ?? new StripeClient(config('subscription.stripe_api_key'));
+        $this->stripe = $stripe ?? app(StripeClient::class);
     }
 
     /**
@@ -42,6 +43,7 @@ class UpdateSubscriptionQuantity
             }
 
             $currency = strtoupper($item->price->currency ?? 'usd');
+            $billingInterval = $item->price->recurring->interval ?? 'month';
 
             // Upcoming invoice gives us the prorated amount due now
             $upcomingInvoice = $this->stripe->invoices->upcoming([
@@ -51,37 +53,31 @@ class UpdateSubscriptionQuantity
                     ['id' => $item->id, 'quantity' => $quantity],
                 ],
                 'subscription_proration_behavior' => 'create_prorations',
+                // Stripe can create a tax rate only for this preview. It cannot be retrieved later.
+                'expand' => ['total_tax_amounts.tax_rate'],
             ]);
-
-            // Extract tax percentage — try total_tax_amounts first, fall back to invoice tax/subtotal
-            $taxPercentage = 0.0;
-            $taxDescription = null;
-            if (! empty($upcomingInvoice->total_tax_amounts)) {
-                $taxAmount = $upcomingInvoice->total_tax_amounts[0] ?? null;
-                if ($taxAmount?->tax_rate) {
-                    $taxRate = $this->stripe->taxRates->retrieve($taxAmount->tax_rate);
-                    $taxPercentage = (float) ($taxRate->percentage ?? 0);
-                    $taxDescription = $taxRate->display_name.' ('.$taxRate->jurisdiction.') '.$taxRate->percentage.'%';
-                }
-            }
-            // Fallback tax percentage from invoice totals - use tax_rate details when available for accuracy
-            if ($taxPercentage === 0.0 && ($upcomingInvoice->tax ?? 0) > 0 && ($upcomingInvoice->subtotal ?? 0) > 0) {
-                $taxPercentage = round(($upcomingInvoice->tax / $upcomingInvoice->subtotal) * 100, 2);
-            }
 
             // Recurring cost for next cycle — read from non-proration invoice lines
             $recurringSubtotal = 0;
+            $recurringTax = 0;
             foreach ($upcomingInvoice->lines->data as $line) {
-                if (! $line->proration) {
-                    $recurringSubtotal += $line->amount;
+                if ($line->proration) {
+                    continue;
+                }
+                $recurringSubtotal += $line->amount;
+                foreach ($line->tax_amounts ?? [] as $taxAmount) {
+                    $recurringTax += $taxAmount->inclusive ? 0 : $taxAmount->amount;
                 }
             }
             $unitPrice = $quantity > 0 ? (int) round($recurringSubtotal / $quantity) : 0;
 
-            $recurringTax = $taxPercentage > 0
-                ? (int) round($recurringSubtotal * $taxPercentage / 100)
-                : 0;
             $recurringTotal = $recurringSubtotal + $recurringTax;
+
+            // A rate can have a percentage although Stripe collects no tax, for example with reverse charge.
+            $taxRate = $upcomingInvoice->total_tax_amounts[0]->tax_rate ?? null;
+            $taxDescription = $recurringTax > 0 && $taxRate
+                ? $taxRate->display_name.' ('.$taxRate->jurisdiction.') '.$taxRate->percentage.'%'
+                : null;
 
             // Due now = amount_due (accounts for customer balance/credits) minus recurring
             $amountDue = $upcomingInvoice->amount_due ?? $upcomingInvoice->total ?? 0;
@@ -99,6 +95,7 @@ class UpdateSubscriptionQuantity
                     'tax_description' => $taxDescription,
                     'quantity' => $quantity,
                     'currency' => $currency,
+                    'billing_interval' => $billingInterval,
                 ],
             ];
         } catch (\Exception $e) {
@@ -153,12 +150,19 @@ class UpdateSubscriptionQuantity
                 \Log::warning("Subscription {$subscription->stripe_subscription_id} quantity updated but invoice not paid (status: {$latestInvoice->status}) for team {$team->name}. Reverting to {$previousQuantity}.");
 
                 // Revert subscription quantity on Stripe
-                $this->stripe->subscriptions->update($subscription->stripe_subscription_id, [
-                    'items' => [
-                        ['id' => $item->id, 'quantity' => $previousQuantity],
-                    ],
-                    'proration_behavior' => 'none',
-                ]);
+                try {
+                    $this->stripe->subscriptions->update($subscription->stripe_subscription_id, [
+                        'items' => [
+                            ['id' => $item->id, 'quantity' => $previousQuantity],
+                        ],
+                        'proration_behavior' => 'none',
+                    ]);
+                } catch (\Exception $revertException) {
+                    \Log::critical("Failed to revert Stripe quantity for subscription {$subscription->stripe_subscription_id}, team {$team->id}. Stripe may have quantity {$quantity} but local is {$previousQuantity}. Error: ".$revertException->getMessage());
+                    send_internal_notification(
+                        "CRITICAL: Stripe quantity revert failed for subscription {$subscription->stripe_subscription_id}, team {$team->id}. Manual reconciliation required."
+                    );
+                }
 
                 // Void the unpaid invoice
                 if ($latestInvoice->id) {
@@ -177,7 +181,7 @@ class UpdateSubscriptionQuantity
             \Log::info("Subscription {$subscription->stripe_subscription_id} quantity updated to {$quantity} for team {$team->name}");
 
             return ['success' => true, 'error' => null];
-        } catch (\Stripe\Exception\InvalidRequestException $e) {
+        } catch (InvalidRequestException $e) {
             \Log::error("Stripe update quantity error for team {$team->id}: ".$e->getMessage());
 
             return ['success' => false, 'error' => 'Stripe error: '.$e->getMessage()];

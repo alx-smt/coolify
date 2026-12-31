@@ -1,7 +1,20 @@
-@php use App\Actions\CoolifyTask\RunRemoteProcess; @endphp
-<div @class([
+@php
+    use App\Actions\CoolifyTask\RunRemoteProcess;
+    use App\Enums\ProcessStatus;
+
+    $exitCode = data_get($activity, 'properties.exitCode');
+    $failedWithoutExitCode = $exitCode === null && data_get($activity, 'properties.status') === ProcessStatus::ERROR->value;
+    $activityStatus = match (true) {
+        ! $activity => null,
+        $failedWithoutExitCode => 'failed',
+        $isPollingActive || $exitCode === null => 'running',
+        (int) $exitCode === 0 => 'finished',
+        default => 'failed',
+    };
+@endphp
+<div data-activity-status="{{ $activityStatus }}" @class([
     'h-full flex flex-col overflow-hidden' => $fullHeight,
-    'h-full overflow-hidden' => !$fullHeight,
+    'overflow-hidden' => !$fullHeight,
 ])>
     @if ($activity)
         @if (isset($header))
@@ -34,10 +47,10 @@
             }
         }" x-init="// Initial scroll
         $nextTick(() => scrollToBottom());
-        
+
         // Add scroll event listener
         $el.addEventListener('scroll', () => handleScroll());
-        
+
         // Set up mutation observer to watch for content changes
         observer = new MutationObserver(() => {
             $nextTick(() => scrollToBottom());
@@ -48,11 +61,14 @@
             characterData: true
         });" x-destroy="observer && observer.disconnect()"
             @class([
-                'flex flex-col w-full px-4 py-2 overflow-y-auto bg-white border border-solid rounded-sm dark:text-white dark:bg-coolgray-100 scrollbar border-neutral-300 dark:border-coolgray-300',
+                'activity-monitor-log flex flex-col w-full min-w-0 max-w-full px-4 py-2 overflow-y-auto bg-white border border-solid rounded-sm dark:text-white dark:bg-coolgray-100 scrollbar border-neutral-300 dark:border-coolgray-300',
                 'flex-1 min-h-0' => $fullHeight,
                 'max-h-96' => !$fullHeight,
             ])>
-            <pre class="font-mono whitespace-pre-wrap" @if ($isPollingActive) wire:poll.1000ms="polling" @endif>{{ RunRemoteProcess::decodeOutput($activity) }}</pre>
+            <pre class="font-logs min-w-0 max-w-full whitespace-pre-wrap wrap-anywhere" @if ($isPollingActive) wire:poll.1000ms="polling" @endif>{{ RunRemoteProcess::decodeOutput($activity) }}</pre>
+            @if ($failedWithoutExitCode)
+                <div class="font-logs text-error">{{ data_get($activity, 'properties.error') ?: 'The task failed.' }}</div>
+            @endif
         </div>
     @else
         @if ($showWaiting)

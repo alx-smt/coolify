@@ -7,6 +7,7 @@ use App\Models\Team;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Queue;
+use Stripe\Exception\InvalidRequestException;
 use Stripe\Service\InvoiceService;
 use Stripe\Service\SubscriptionService;
 use Stripe\Service\TaxRateService;
@@ -46,7 +47,7 @@ beforeEach(function () {
             'data' => [(object) [
                 'id' => 'si_item_123',
                 'quantity' => 2,
-                'price' => (object) ['unit_amount' => 500, 'currency' => 'usd'],
+                'price' => (object) ['unit_amount' => 500, 'currency' => 'usd', 'recurring' => (object) ['interval' => 'month']],
             ]],
         ],
     ];
@@ -187,7 +188,7 @@ describe('UpdateSubscriptionQuantity::execute', function () {
     test('handles stripe API error gracefully', function () {
         $this->mockSubscriptions
             ->shouldReceive('retrieve')
-            ->andThrow(new \Stripe\Exception\InvalidRequestException('Subscription not found'));
+            ->andThrow(new InvalidRequestException('Subscription not found'));
 
         $action = new UpdateSubscriptionQuantity($this->mockStripe);
         $result = $action->execute($this->team, 5);
@@ -199,7 +200,7 @@ describe('UpdateSubscriptionQuantity::execute', function () {
     test('handles generic exception gracefully', function () {
         $this->mockSubscriptions
             ->shouldReceive('retrieve')
-            ->andThrow(new \RuntimeException('Network error'));
+            ->andThrow(new RuntimeException('Network error'));
 
         $action = new UpdateSubscriptionQuantity($this->mockStripe);
         $result = $action->execute($this->team, 5);
@@ -225,6 +226,7 @@ describe('UpdateSubscriptionQuantity::fetchPricePreview', function () {
                     ['id' => 'si_item_123', 'quantity' => 3],
                 ],
                 'subscription_proration_behavior' => 'create_prorations',
+                'expand' => ['total_tax_amounts.tax_rate'],
             ])
             ->andReturn((object) [
                 'amount_due' => 2540,
@@ -236,21 +238,12 @@ describe('UpdateSubscriptionQuantity::fetchPricePreview', function () {
                     'data' => [
                         (object) ['amount' => -300, 'proration' => true],  // credit for unused
                         (object) ['amount' => 800, 'proration' => true],   // charge for new qty
-                        (object) ['amount' => 1500, 'proration' => false], // next cycle
+                        (object) ['amount' => 1500, 'proration' => false, 'tax_amounts' => [(object) ['amount' => 405, 'inclusive' => false]]], // next cycle
                     ],
                 ],
                 'total_tax_amounts' => [
-                    (object) ['tax_rate' => 'txr_123'],
+                    (object) ['tax_rate' => (object) ['display_name' => 'VAT', 'jurisdiction' => 'HU', 'percentage' => 27]],
                 ],
-            ]);
-
-        $this->mockTaxRates
-            ->shouldReceive('retrieve')
-            ->with('txr_123')
-            ->andReturn((object) [
-                'display_name' => 'VAT',
-                'jurisdiction' => 'HU',
-                'percentage' => 27,
             ]);
 
         $action = new UpdateSubscriptionQuantity($this->mockStripe);
@@ -270,6 +263,85 @@ describe('UpdateSubscriptionQuantity::fetchPricePreview', function () {
         expect($result['preview']['tax_description'])->toContain('27%');
         expect($result['preview']['quantity'])->toBe(3);
         expect($result['preview']['currency'])->toBe('USD');
+        expect($result['preview']['billing_interval'])->toBe('month');
+    });
+
+    test('shows no tax when Stripe does not collect tax in the country of the customer', function () {
+        $this->mockSubscriptions->shouldReceive('retrieve')->andReturn($this->stripeSubscriptionResponse);
+        $this->mockTaxRates
+            ->shouldReceive('retrieve')
+            ->andThrow(new InvalidRequestException("No such tax rate: 'txr_preview'"));
+
+        $this->mockInvoices->shouldReceive('upcoming')->andReturnUsing(function (array $params) {
+            $expanded = in_array('total_tax_amounts.tax_rate', $params['expand'] ?? [], true);
+
+            return (object) [
+                'amount_due' => 2460,
+                'total' => 2460,
+                'subtotal' => 2460,
+                'tax' => 0,
+                'currency' => 'usd',
+                'lines' => (object) [
+                    'data' => [
+                        (object) ['amount' => 160, 'proration' => true],
+                        (object) ['amount' => 2300, 'proration' => false, 'tax_amounts' => [(object) ['amount' => 0, 'inclusive' => false]]],
+                    ],
+                ],
+                'total_tax_amounts' => [(object) [
+                    'amount' => 0,
+                    'tax_rate' => $expanded
+                        ? (object) ['display_name' => 'VAT', 'jurisdiction' => 'Albania', 'percentage' => 21]
+                        : 'txr_preview',
+                ]],
+            ];
+        });
+
+        $result = (new UpdateSubscriptionQuantity($this->mockStripe))->fetchPricePreview($this->team, 8);
+
+        expect($result['success'])->toBeTrue()
+            ->and($result['preview']['due_now'])->toBe(160)
+            ->and($result['preview']['recurring_tax'])->toBe(0)
+            ->and($result['preview']['recurring_total'])->toBe(2300)
+            ->and($result['preview']['tax_description'])->toBeNull();
+    });
+
+    test('returns yearly billing interval for annual subscriptions', function () {
+        $yearlySubscriptionResponse = (object) [
+            'items' => (object) [
+                'data' => [(object) [
+                    'id' => 'si_item_123',
+                    'quantity' => 2,
+                    'price' => (object) ['unit_amount' => 500, 'currency' => 'usd', 'recurring' => (object) ['interval' => 'year']],
+                ]],
+            ],
+        ];
+
+        $this->mockSubscriptions
+            ->shouldReceive('retrieve')
+            ->with('sub_test_qty')
+            ->andReturn($yearlySubscriptionResponse);
+
+        $this->mockInvoices
+            ->shouldReceive('upcoming')
+            ->andReturn((object) [
+                'amount_due' => 1000,
+                'total' => 1000,
+                'subtotal' => 1000,
+                'tax' => 0,
+                'currency' => 'usd',
+                'lines' => (object) [
+                    'data' => [
+                        (object) ['amount' => 1000, 'proration' => false],
+                    ],
+                ],
+                'total_tax_amounts' => [],
+            ]);
+
+        $action = new UpdateSubscriptionQuantity($this->mockStripe);
+        $result = $action->fetchPricePreview($this->team, 2);
+
+        expect($result['success'])->toBeTrue();
+        expect($result['preview']['billing_interval'])->toBe('year');
     });
 
     test('returns preview without tax when no tax applies', function () {
@@ -336,7 +408,7 @@ describe('UpdateSubscriptionQuantity::fetchPricePreview', function () {
     test('handles Stripe API error gracefully', function () {
         $this->mockSubscriptions
             ->shouldReceive('retrieve')
-            ->andThrow(new \RuntimeException('API error'));
+            ->andThrow(new RuntimeException('API error'));
 
         $action = new UpdateSubscriptionQuantity($this->mockStripe);
         $result = $action->fetchPricePreview($this->team, 5);
